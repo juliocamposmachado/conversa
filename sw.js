@@ -1,6 +1,6 @@
 // SALVE — service worker simples: cache só do app shell (mesma origem).
 // MQTT (WebSocket) e pastes (outra origem) nunca passam por aqui.
-const CACHE = "salve-shell-v1";
+const CACHE = "salve-shell-v2";
 const SHELL = ["./", "index.html", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (e) => {
