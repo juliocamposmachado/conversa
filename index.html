@@ -42,6 +42,11 @@ button:disabled{opacity:.5}
 .ok{color:#7ee787}
 h2{margin:4px 0 10px}
 .oculto{display:none}
+.sala-linha{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 4px;border-bottom:1px solid var(--cinza2);flex-wrap:wrap}
+.sala-linha b{overflow-wrap:anywhere}.sala-linha span{color:#aaa;font-size:12px}
+.sala-linha button{padding:8px 14px;font-size:14px}
+.membro{display:inline-block;background:var(--cinza2);border-radius:999px;padding:5px 11px;margin:3px 4px 3px 0;font-size:13px}
+.membro.falando{background:var(--vermelho);font-weight:700}
 footer{max-width:760px;margin:0 auto;padding:0 16px 28px;color:#999;font-size:12px;line-height:1.6}
 a{color:#ff6b66}
 </style>
@@ -103,6 +108,23 @@ a{color:#ff6b66}
 </div>
 
 <div class="card">
+<h2>🎙️ Salas de áudio — estilo 145</h2>
+<p class="aviso">Sala de voz aberta: todo mundo falando ao mesmo tempo, aquela bagunça gostosa. Sem servidor de mídia — a voz vai direto de aparelho pra aparelho, por isso cada sala cabe <b>até 8 falando ao mesmo tempo; lotou, cria a sua</b>. O microfone só é pedido quando você entra numa sala.</p>
+<div id="salas-lista"><p class="aviso">procurando salas nos espelhos…</p></div>
+<div id="sala-atual" class="oculto">
+<p class="aviso" id="sala-atual-titulo"></p>
+<div id="sala-membros"></div>
+<p class="linha"><button class="sec" id="btn-mudo">🔇 Ficar mudo</button><button id="btn-sair-sala">Sair da sala</button></p>
+<p id="sala-status" class="aviso"></p>
+</div>
+<div class="linha" style="margin-top:10px">
+<input id="nova-sala" placeholder="nome da sua sala de áudio" maxlength="40" autocomplete="off">
+<button id="btn-criar-sala" class="sec">Criar minha sala</button>
+</div>
+<div id="audios-sala" class="oculto"></div>
+</div>
+
+<div class="card">
 <h2 id="titulo-conversa">📣 Sala geral</h2>
 <p id="nota-conversa" class="aviso">Sala pública: o que você escrever aqui é público e assinado com sua chave.</p>
 <p class="linha"><button id="btn-ligar" class="oculto">📞 Ligar por voz</button><button id="btn-convidar" class="sec">Convidar alguém pro SALVE</button></p>
@@ -116,7 +138,7 @@ a{color:#ff6b66}
 </section>
 </main>
 <footer>
-SALVE roda sem banco de dados central e sem servidor próprio: cada perfil e mensagem é um documento assinado espelhado em paste público (Paste-Database) e anunciado em brokers MQTT públicos, sem servidor próprio. Conversa direta vai cifrada (ECDH + AES-GCM) — no espelho fica só o código embaralhado; quem vê o espelho sabe quem falou com quem e quando, mas não lê o conteúdo. Sala geral é pública. Ligação de voz é aparelho-a-aparelho (WebRTC): o microfone só é pedido ao ligar ou atender, e a sinalização passa assinada pelos brokers — sem servidor de chamada. Quem não está com o SALVE aberto não recebe ligação nem notificação push (o navegador não entrega isso sem servidor): pra essa pessoa, use o convite. Como não há dono do banco, um @nome vale pela primeira chave que o reivindicou: mensagens de outra chave usando o mesmo nome são recusadas. Apagar de verdade um paste público não é garantido. Feito por Julio Campos Machado.
+SALVE roda sem banco de dados central e sem servidor próprio: cada perfil e mensagem é um documento assinado espelhado em paste público (Paste-Database) e anunciado em brokers MQTT públicos, sem servidor próprio. Conversa direta vai cifrada (ECDH + AES-GCM) — no espelho fica só o código embaralhado; quem vê o espelho sabe quem falou com quem e quando, mas não lê o conteúdo. Sala geral é pública. Ligação de voz é aparelho-a-aparelho (WebRTC): o microfone só é pedido ao ligar ou atender, e a sinalização passa assinada pelos brokers — sem servidor de chamada. Salas de áudio estilo 145 são malha aparelho-a-aparelho com teto de 8 por sala (sem servidor de mídia, mais que isso pesa e falha); quem está na sala escuta todo mundo, e a presença na sala é pública. Quem não está com o SALVE aberto não recebe ligação nem notificação push (o navegador não entrega isso sem servidor): pra essa pessoa, use o convite. Como não há dono do banco, um @nome vale pela primeira chave que o reivindicou: mensagens de outra chave usando o mesmo nome são recusadas. Apagar de verdade um paste público não é garantido. Feito por Julio Campos Machado.
 </footer>
 
 <script id="salve-core">
@@ -259,7 +281,10 @@ const SALVE = (() => {
     if(!conexoes.length) throw new Error("nenhum broker público respondeu");
     return conexoes.length;
   }
-  const topicoDe = rec => TOPICO+"/"+rec.tipo+"/"+(rec.tipo==="perfil"||rec.tipo==="presenca"?rec.de:(rec.tipo==="dm"||rec.tipo==="sinal")?rec.para+"/"+rec.id:rec.id);
+  const topicoDe = rec => TOPICO+"/"+rec.tipo+"/"+(rec.tipo==="perfil"||rec.tipo==="presenca"?rec.de:(rec.tipo==="dm"||rec.tipo==="sinal")?rec.para+"/"+rec.id:rec.tipo==="sala-audio"?rec.sala:rec.id);
+  const LIMITE_SALA = 8; // malha aparelho-a-aparelho: até 8 falando ao mesmo tempo
+  const podeEntrarSala = (membros, nome) => membros.includes(nome) || membros.length < LIMITE_SALA;
+  const slugSala = nome => nome.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,40);
   async function publicar(ident, rec, opcoes){
     opcoes=opcoes||{};
     rec.v=1; rec.app="SALVE"; rec.id=rec.id||novoId(); rec.ts=rec.ts||Date.now(); rec.de=ident.nome;
@@ -283,7 +308,7 @@ const SALVE = (() => {
     }
     return perfis;
   }
-  return {criarIdentidade,assinar,verificar,cifrarDM,decifrarDM,publicar,conectar,perfisDe,nomeValido,novoId,TOPICO};
+  return {criarIdentidade,assinar,verificar,cifrarDM,decifrarDM,publicar,conectar,perfisDe,nomeValido,novoId,TOPICO,LIMITE_SALA,podeEntrarSala,slugSala};
 })();
 if(typeof module!=="undefined") module.exports = SALVE;
 </script>
@@ -301,15 +326,16 @@ const hora = ts => new Date(ts).toLocaleTimeString("pt-BR",{hour:"2-digit",minut
 let conectado=false;
 async function atualizar(){
   perfis = await SALVE.perfisDe(registros);
+  for(const rec of Object.values(presencas)) verificarPresenca(rec);
   $("status-rede").textContent = (conectado?"no ar":"conectando…")+" · "+Object.keys(perfis).length+" pessoa(s) · sem banco central";
-  desenharPessoas(); await desenharMensagens();
+  desenharPessoas(); desenharSalas(); await desenharMensagens();
 }
 async function ligarRede(){
   try{
     const n = await SALVE.conectar(async (topico,rec,retido)=>{
       if(!rec || !rec.id) return;
       if(rec.tipo==="sinal"){ if(!retido) receberSinal(rec); return; }
-      if(rec.tipo==="presenca"){ presencas[rec.de]=rec; desenharPessoas(); return; }
+      if(rec.tipo==="presenca"){ presencas[rec.de]=rec; verificarPresenca(rec); desenharPessoas(); desenharSalas(); return; }
       if(!registros[rec.id]){
         registros[rec.id]=rec; salvarCache();
         if(ident && rec.de!==ident.nome && (rec.tipo==="sala"||(rec.tipo==="dm"&&rec.para===ident.nome)) && rec.ts>abriuEm-5000) tocarUhOh();
@@ -447,7 +473,13 @@ let presencas={};
 const estaOnline = n => { const p=presencas[n]; return !!(p && p.online!==false && Date.now()-p.ts<75000); };
 async function publicarPresenca(){
   if(!ident) return;
-  try{ await SALVE.publicar(ident,{tipo:"presenca",online:true},{espelho:false,eco:false}); }catch(e){}
+  try{ await SALVE.publicar(ident,{tipo:"presenca",online:true,sala:salaVoz?salaVoz.id:null,salaNome:salaVoz?salaVoz.nome:null,mudo:!!(salaVoz&&salaVoz.mudo)},{espelho:false,eco:false}); }catch(e){}
+}
+const presencasVerificadas=new Set();
+async function verificarPresenca(rec){
+  const perfil=perfis[rec.de];
+  if(!perfil) return;
+  if(await SALVE.verificar(rec,perfil.ecdsaPub)) presencasVerificadas.add(rec.id);
 }
 window.addEventListener("beforeunload",()=>{ if(ident) SALVE.publicar(ident,{tipo:"presenca",online:false},{espelho:false,eco:false}).catch(()=>{}); });
 
@@ -534,6 +566,7 @@ async function receberSinal(rec){
   const perfil=perfis[rec.de]; if(!perfil) return;
   if(!(await SALVE.verificar(rec,perfil.ecdsaPub))) return; // impostor fora
   const corpo=rec.corpo||{};
+  if(String(corpo.sinal||"").startsWith("sala-")){ receberSinalSala(rec,corpo); return; }
   if(corpo.sinal==="oferta"){
     if(chamada){ enviarSinal(rec.de,{sinal:"ocupado"}).catch(()=>{}); return; }
     chamada={para:rec.de,oferta:corpo.sdp,estado:"recebendo",candidatos:[]};
@@ -547,6 +580,194 @@ async function receberSinal(rec){
   else if(corpo.sinal==="ocupado") fimChamada("@"+rec.de+" está em outra ligação.");
   else if(corpo.sinal==="fim") fimChamada("Ligação encerrada por @"+rec.de+".");
 }
+
+/* --- salas de áudio estilo 145: malha WebRTC, teto de 8, sem servidor de mídia --- */
+let salaVoz=null; // {id,nome,stream,mudo,peers:Map(nome->{pc,audio,candidatos,falando}),analisadores:[]}
+const SALA_GERAL={id:"geral",nome:"Sala geral de voz"};
+function membrosDaSala(id){
+  const membros=new Set();
+  for(const p of Object.values(presencas)){
+    if(p.sala===id && p.online!==false && Date.now()-p.ts<75000 && presencasVerificadas.has(p.id)) membros.add(p.de);
+  }
+  if(salaVoz && salaVoz.id===id && ident) membros.add(ident.nome);
+  return [...membros].sort();
+}
+function salasConhecidas(){
+  const salas=new Map([[SALA_GERAL.id,{...SALA_GERAL,criador:null}]]);
+  for(const rec of Object.values(registros)){
+    if(rec.tipo==="sala-audio" && rec.sala && rec.nomeSala) salas.set(rec.sala,{id:rec.sala,nome:String(rec.nomeSala).slice(0,40),criador:rec.de});
+  }
+  for(const p of Object.values(presencas)){
+    if(p.sala && p.salaNome && !salas.has(p.sala)) salas.set(p.sala,{id:p.sala,nome:String(p.salaNome).slice(0,40),criador:null});
+  }
+  return [...salas.values()];
+}
+function desenharSalas(){
+  if(!ident) return;
+  const el=$("salas-lista"); if(!el) return;
+  el.innerHTML=salasConhecidas().map(sala=>{
+    const membros=membrosDaSala(sala.id);
+    const dentro=salaVoz&&salaVoz.id===sala.id;
+    const lotada=!SALVE.podeEntrarSala(membros,ident.nome);
+    return '<div class="sala-linha"><div><b>🎙️ '+esc(sala.nome)+'</b><br><span>'+membros.length+'/'+SALVE.LIMITE_SALA+' falando'+(sala.criador?' · criada por @'+esc(sala.criador):'')+(lotada&&!dentro?' · LOTOU — cria a sua 😉':'')+'</span></div>'
+      +(dentro?'<span class="online">● você está aqui</span>':'<button data-entrar-sala="'+esc(sala.id)+'" '+(lotada?'disabled':'')+'>Entrar e falar</button>')+'</div>';
+  }).join("");
+  document.querySelectorAll("[data-entrar-sala]").forEach(b=>b.onclick=()=>{
+    const sala=salasConhecidas().find(x=>x.id===b.dataset.entrarSala);
+    if(sala) entrarSala(sala);
+  });
+  desenharMembrosSala();
+}
+function desenharMembrosSala(){
+  const caixa=$("sala-atual"); if(!caixa) return;
+  caixa.classList.toggle("oculto",!salaVoz);
+  if(!salaVoz) return;
+  const membros=membrosDaSala(salaVoz.id);
+  $("sala-atual-titulo").innerHTML="Você está na <b>🎙️ "+esc(salaVoz.nome)+"</b> — "+membros.length+"/"+SALVE.LIMITE_SALA+" falando ao mesmo tempo.";
+  $("sala-membros").innerHTML=membros.map(n=>{
+    const falando = n===ident.nome ? salaVoz.euFalando : !!(salaVoz.peers.get(n)&&salaVoz.peers.get(n).falando);
+    const mudo = n===ident.nome ? salaVoz.mudo : !!(presencas[n]&&presencas[n].mudo);
+    return '<span class="membro'+(falando&&!mudo?" falando":"")+'">'+(mudo?"🔇":"🎙️")+" @"+esc(n)+(n===ident.nome?" (você)":"")+"</span>";
+  }).join("") || '<span class="aviso">só você por enquanto — chama a turma!</span>';
+  $("btn-mudo").textContent=salaVoz.mudo?"🎙️ Desmutar":"🔇 Ficar mudo";
+}
+function vigiarNivel(stream,aoMudar){
+  try{
+    ctxAudio=ctxAudio||new (window.AudioContext||window.webkitAudioContext)();
+    const fonte=ctxAudio.createMediaStreamSource(stream), an=ctxAudio.createAnalyser();
+    an.fftSize=512; fonte.connect(an);
+    const dados=new Uint8Array(an.frequencyBinCount);
+    const timer=setInterval(()=>{
+      an.getByteTimeDomainData(dados);
+      let soma=0; for(const v of dados){ const d=(v-128)/128; soma+=d*d; }
+      aoMudar(Math.sqrt(soma/dados.length)>0.04);
+    },180);
+    return ()=>clearInterval(timer);
+  }catch(e){ return ()=>{}; }
+}
+async function entrarSala(sala){
+  if(!ident) return;
+  if(salaVoz && salaVoz.id===sala.id) return;
+  const membros=membrosDaSala(sala.id);
+  if(!SALVE.podeEntrarSala(membros,ident.nome)){ alert("A sala "+sala.nome+" lotou ("+SALVE.LIMITE_SALA+"/"+SALVE.LIMITE_SALA+"). Cria a sua aqui embaixo! 🎙️"); return; }
+  if(salaVoz) sairSala();
+  try{
+    $("sala-status") && ($("sala-status").textContent="Pedindo permissão do microfone…");
+    const stream=await pegarMicrofone();
+    salaVoz={id:sala.id,nome:sala.nome,stream,mudo:false,peers:new Map(),euFalando:false,pararNivel:null};
+    salaVoz.pararNivel=vigiarNivel(stream,f=>{ if(salaVoz&&salaVoz.euFalando!==f){ salaVoz.euFalando=f; desenharMembrosSala(); } });
+    await publicarPresenca();
+    desenharSalas();
+    // quem entra chama quem já está (malha); quem já está só responde
+    for(const nome of membrosDaSala(sala.id)) if(nome!==ident.nome) chamarNaSala(nome);
+    $("sala-status").textContent="Você entrou! Fala aí — todo mundo na sala escuta ao mesmo tempo. 📣";
+  }catch(e){
+    salaVoz=null;
+    alert("Não deu pra entrar na sala: "+(e.name==="NotAllowedError"?"permissão do microfone negada.":e.message));
+    desenharSalas();
+  }
+}
+function sairSala(){
+  if(!salaVoz) return;
+  for(const [nome,par] of salaVoz.peers){ enviarSinal(nome,{sinal:"sala-saiu",sala:salaVoz.id}).catch(()=>{}); fecharPar(nome); }
+  salaVoz.pararNivel&&salaVoz.pararNivel();
+  salaVoz.stream.getTracks().forEach(t=>t.stop());
+  salaVoz=null;
+  publicarPresenca(); desenharSalas();
+}
+function fecharPar(nome){
+  if(!salaVoz) return;
+  const par=salaVoz.peers.get(nome); if(!par) return;
+  par.pararNivel&&par.pararNivel();
+  try{par.pc.close();}catch(e){}
+  par.audio.remove();
+  salaVoz.peers.delete(nome);
+}
+function novoParSala(nome){
+  const pc=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun.cloudflare.com:3478"}]});
+  const audio=document.createElement("audio"); audio.autoplay=true; $("audios-sala").appendChild(audio);
+  const par={pc,audio,candidatos:[],falando:false,pararNivel:null,ofereci:false};
+  salaVoz.stream.getTracks().forEach(t=>pc.addTrack(t,salaVoz.stream));
+  pc.onicecandidate=e=>{ if(e.candidate&&salaVoz) enviarSinal(nome,{sinal:"sala-ice",sala:salaVoz.id,candidato:e.candidate.toJSON()}).catch(()=>{}); };
+  pc.ontrack=e=>{ audio.srcObject=e.streams[0]; par.pararNivel=vigiarNivel(e.streams[0],f=>{ if(par.falando!==f){ par.falando=f; desenharMembrosSala(); } }); };
+  pc.onconnectionstatechange=()=>{ if(["failed","closed"].includes(pc.connectionState)) fecharPar(nome); desenharMembrosSala(); };
+  salaVoz.peers.set(nome,par);
+  return par;
+}
+async function chamarNaSala(nome){
+  if(!salaVoz || salaVoz.peers.has(nome)) return;
+  if(salaVoz.peers.size>=SALVE.LIMITE_SALA-1) return; // teto da malha
+  const par=novoParSala(nome); par.ofereci=true;
+  const oferta=await par.pc.createOffer(); await par.pc.setLocalDescription(oferta);
+  await enviarSinal(nome,{sinal:"sala-oferta",sala:salaVoz.id,sdp:oferta});
+}
+async function receberSinalSala(rec,corpo){
+  if(!salaVoz || corpo.sala!==salaVoz.id) return;
+  const nome=rec.de;
+  if(corpo.sinal==="sala-saiu"){ fecharPar(nome); desenharSalas(); return; }
+  if(corpo.sinal==="sala-oferta"){
+    const membros=membrosDaSala(salaVoz.id);
+    if(!SALVE.podeEntrarSala([...new Set([...membros,nome])],nome) && !salaVoz.peers.has(nome)){
+      enviarSinal(nome,{sinal:"sala-cheia",sala:salaVoz.id}).catch(()=>{}); return;
+    }
+    let par=salaVoz.peers.get(nome);
+    if(par && par.ofereci){
+      // os dois chamaram ao mesmo tempo: quem tem o @nome menor mantém a oferta
+      if(ident.nome<nome) return;
+      fecharPar(nome); par=null;
+    }
+    par=par||novoParSala(nome);
+    await par.pc.setRemoteDescription(corpo.sdp).catch(()=>{});
+    for(const c of par.candidatos) await par.pc.addIceCandidate(c).catch(()=>{});
+    par.candidatos=[];
+    const resposta=await par.pc.createAnswer(); await par.pc.setLocalDescription(resposta);
+    await enviarSinal(nome,{sinal:"sala-resposta",sala:salaVoz.id,sdp:resposta});
+    desenharSalas();
+  }
+  else if(corpo.sinal==="sala-resposta"){
+    const par=salaVoz.peers.get(nome); if(!par) return;
+    await par.pc.setRemoteDescription(corpo.sdp).catch(()=>{});
+    for(const c of par.candidatos) await par.pc.addIceCandidate(c).catch(()=>{});
+    par.candidatos=[]; desenharSalas();
+  }
+  else if(corpo.sinal==="sala-ice"){
+    const par=salaVoz.peers.get(nome); if(!par) return;
+    if(par.pc.remoteDescription) par.pc.addIceCandidate(corpo.candidato).catch(()=>{});
+    else par.candidatos.push(corpo.candidato);
+  }
+  else if(corpo.sinal==="sala-cheia"){
+    $("sala-status").textContent="A sala lotou ("+SALVE.LIMITE_SALA+"/"+SALVE.LIMITE_SALA+"). Cria a sua aqui embaixo! 🎙️";
+    sairSala();
+  }
+}
+$("btn-sair-sala").onclick=sairSala;
+$("btn-mudo").onclick=()=>{
+  if(!salaVoz) return;
+  salaVoz.mudo=!salaVoz.mudo;
+  salaVoz.stream.getAudioTracks().forEach(t=>t.enabled=!salaVoz.mudo);
+  publicarPresenca(); desenharMembrosSala();
+};
+$("btn-criar-sala").onclick=async()=>{
+  if(!ident) return;
+  const nome=$("nova-sala").value.trim().slice(0,40);
+  if(nome.length<3){ alert("Dá um nome pra sua sala (3 letras pelo menos)."); return; }
+  const id=SALVE.slugSala(nome)+"-"+Math.random().toString(36).slice(2,7);
+  try{
+    await SALVE.publicar(ident,{tipo:"sala-audio",sala:id,nomeSala:nome});
+    $("nova-sala").value="";
+    atualizar();
+    entrarSala({id,nome});
+  }catch(e){ alert("Não deu pra criar a sala: "+e.message); }
+};
+// poda quem sumiu da sala e mantém contagens vivas
+setInterval(()=>{
+  if(salaVoz){
+    const membros=membrosDaSala(salaVoz.id);
+    for(const nome of [...salaVoz.peers.keys()]) if(!membros.includes(nome)) fecharPar(nome);
+  }
+  desenharSalas();
+},10000);
+window.addEventListener("beforeunload",()=>{ if(salaVoz) sairSala(); });
 
 function entrar(){
   $("tela-entrada").classList.add("oculto");
