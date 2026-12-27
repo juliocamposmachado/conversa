@@ -26,7 +26,8 @@ input,textarea{width:100%;background:#000;color:#fff;border:1px solid var(--cinz
 button{background:var(--vermelho);color:#fff;border:0;border-radius:10px;padding:12px 18px;font-size:16px;font-weight:700;cursor:pointer}
 button.sec{background:var(--cinza2)}
 button:disabled{opacity:.5}
-.linha{display:flex;gap:8px}.linha>*{flex:1}.linha>button{flex:0 0 auto}
+.linha{display:flex;gap:8px;flex-wrap:wrap}.linha>*{flex:1 1 auto;min-width:0}.linha>button{flex:0 1 auto}
+#meu-nome{overflow-wrap:anywhere}
 .pessoa{display:flex;justify-content:space-between;align-items:center;padding:10px 4px;border-bottom:1px solid var(--cinza2);cursor:pointer}
 .pessoa b{color:#fff}.pessoa span{color:#aaa;font-size:12px}
 .pessoa .ligar{padding:8px 12px;font-size:14px}
