@@ -126,8 +126,10 @@ html{background:#010101}
 </div>
 <div class="linha" style="margin-top:10px">
 <input id="nova-sala" placeholder="nome da sua sala de áudio" maxlength="40" autocomplete="off">
+<input id="nova-sala-senha" type="password" placeholder="🔒 senha da sala (opcional)" maxlength="64" autocomplete="new-password">
 <button id="btn-criar-sala" class="sec">Criar minha sala</button>
 </div>
+<p class="aviso">Senha vazia = sala aberta pra todo mundo. Com senha, a sala aparece na lista com 🔒, mas só entra quem digitar a senha certa — ela nunca vai em texto puro pra rede, só uma prova criptográfica. Escolhe uma senha forte: como o registro é público, senha fraca pode ser adivinhada por tentativa.</p>
 <div id="audios-sala" class="oculto"></div>
 </div>
 
@@ -145,7 +147,7 @@ html{background:#010101}
 </section>
 </main>
 <footer>
-SALVE roda sem banco de dados central e sem servidor próprio: cada perfil e mensagem é um documento assinado espelhado em paste público (Paste-Database) e anunciado em brokers MQTT públicos, sem servidor próprio. Conversa direta vai cifrada (ECDH + AES-GCM) — no espelho fica só o código embaralhado; quem vê o espelho sabe quem falou com quem e quando, mas não lê o conteúdo. Sala geral é pública. Ligação de voz é aparelho-a-aparelho (WebRTC): o microfone só é pedido ao ligar ou atender, e a sinalização passa assinada pelos brokers — sem servidor de chamada. Salas de áudio estilo 145 são malha aparelho-a-aparelho com teto de 8 por sala (sem servidor de mídia, mais que isso pesa e falha); quem está na sala escuta todo mundo, e a presença na sala é pública. Quem não está com o SALVE aberto não recebe ligação nem notificação push (o navegador não entrega isso sem servidor): pra essa pessoa, use o convite. Como não há dono do banco, um @nome vale pela primeira chave que o reivindicou: mensagens de outra chave usando o mesmo nome são recusadas. Apagar de verdade um paste público não é garantido. Feito por Julio Campos Machado.
+SALVE roda sem banco de dados central e sem servidor próprio: cada perfil e mensagem é um documento assinado espelhado em paste público (Paste-Database) e anunciado em brokers MQTT públicos, sem servidor próprio. Conversa direta vai cifrada (ECDH + AES-GCM) — no espelho fica só o código embaralhado; quem vê o espelho sabe quem falou com quem e quando, mas não lê o conteúdo. Sala geral é pública. Ligação de voz é aparelho-a-aparelho (WebRTC): o microfone só é pedido ao ligar ou atender, e a sinalização passa assinada pelos brokers — sem servidor de chamada. Salas de áudio estilo 145 são malha aparelho-a-aparelho com teto de 8 por sala (sem servidor de mídia, mais que isso pesa e falha); quem está na sala escuta todo mundo, e a presença na sala é pública. Sala de áudio com senha aparece na lista com 🔒 e só entra quem sabe a senha: a senha nunca viaja em texto puro, no registro público vai só sal + verificador PBKDF2 e a malha confere uma prova HMAC antes de aceitar — mas senha fraca pode ser adivinhada por tentativa contra o registro público, então usa senha forte. Quem não está com o SALVE aberto não recebe ligação nem notificação push (o navegador não entrega isso sem servidor): pra essa pessoa, use o convite. Como não há dono do banco, um @nome vale pela primeira chave que o reivindicou: mensagens de outra chave usando o mesmo nome são recusadas. Apagar de verdade um paste público não é garantido. Feito por Julio Campos Machado.
 </footer>
 
 <script id="salve-core">
@@ -289,6 +291,46 @@ const SALVE = (() => {
     return conexoes.length;
   }
   const topicoDe = rec => TOPICO+"/"+rec.tipo+"/"+(rec.tipo==="perfil"||rec.tipo==="presenca"?rec.de:(rec.tipo==="dm"||rec.tipo==="sinal")?rec.para+"/"+rec.id:rec.tipo==="sala-audio"?rec.sala:rec.id);
+  /* --- senha de sala privada: a senha nunca sai do aparelho.
+         No registro público vai só sal + verificador (PBKDF2-SHA256);
+         quem entra deriva a chave localmente e confere o verificador.
+         Na malha, oferta/resposta carregam um HMAC dessa chave amarrado
+         à sala, a quem manda, a quem recebe e ao SDP: quem já está na
+         sala só aceita quem provar que sabe a senha, sem a senha viajar. --- */
+  const ITER_SENHA_SALA = 150000;
+  const igualConstante = (a,b) => { if(typeof a!=="string"||typeof b!=="string"||a.length!==b.length) return false; let d=0; for(let i=0;i<a.length;i++) d|=a.charCodeAt(i)^b.charCodeAt(i); return d===0; };
+  async function derivarChaveSala(senha, salB64, iter){
+    const base = await crypto.subtle.importKey("raw",enc.encode(senha),"PBKDF2",false,["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt:unb64(salB64),iterations:iter},base,256);
+    return b64(bits);
+  }
+  async function criarProvaSenhaSala(senha){
+    const sal = b64(crypto.getRandomValues(new Uint8Array(16)));
+    const chave = await derivarChaveSala(senha,sal,ITER_SENHA_SALA);
+    const verificador = await sha256hex("SALVE-SALA-SENHA-v1:"+chave);
+    return { registro:{v:1,alg:"PBKDF2-SHA256",iter:ITER_SENHA_SALA,sal,verificador}, chave };
+  }
+  async function conferirSenhaSala(senha, registro){
+    try{
+      if(!registro || registro.alg!=="PBKDF2-SHA256") return {ok:false,chave:null};
+      const iter = Math.floor(Number(registro.iter));
+      if(!(iter>=10000 && iter<=1000000) || typeof registro.sal!=="string" || typeof registro.verificador!=="string") return {ok:false,chave:null};
+      const chave = await derivarChaveSala(senha,registro.sal,iter);
+      const verificador = await sha256hex("SALVE-SALA-SENHA-v1:"+chave);
+      const ok = igualConstante(verificador,registro.verificador);
+      return {ok, chave: ok?chave:null};
+    }catch(e){ return {ok:false,chave:null}; }
+  }
+  async function provaEntradaSala(chave, sala, de, para, sdp){
+    if(!chave) return null;
+    const k = await crypto.subtle.importKey("raw",unb64(chave),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+    const msg = ["SALVE-SALA-ENTRADA-v1",sala,de,para,await sha256hex(JSON.stringify(sdp))].join(":");
+    return b64(await crypto.subtle.sign("HMAC",k,enc.encode(msg)));
+  }
+  async function conferirEntradaSala(chave, sala, de, para, sdp, prova){
+    if(!chave || !prova) return false;
+    try{ return igualConstante(await provaEntradaSala(chave,sala,de,para,sdp), prova); }catch(e){ return false; }
+  }
   const LIMITE_SALA = 8; // malha aparelho-a-aparelho: até 8 falando ao mesmo tempo
   const podeEntrarSala = (membros, nome) => membros.includes(nome) || membros.length < LIMITE_SALA;
   const slugSala = nome => nome.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"").slice(0,40);
@@ -315,7 +357,7 @@ const SALVE = (() => {
     }
     return perfis;
   }
-  return {criarIdentidade,assinar,verificar,cifrarDM,decifrarDM,publicar,conectar,perfisDe,nomeValido,novoId,TOPICO,LIMITE_SALA,podeEntrarSala,slugSala};
+  return {criarIdentidade,assinar,verificar,cifrarDM,decifrarDM,publicar,conectar,perfisDe,nomeValido,novoId,TOPICO,LIMITE_SALA,podeEntrarSala,slugSala,criarProvaSenhaSala,conferirSenhaSala,provaEntradaSala,conferirEntradaSala};
 })();
 if(typeof module!=="undefined") module.exports = SALVE;
 </script>
@@ -334,6 +376,7 @@ let conectado=false;
 async function atualizar(){
   perfis = await SALVE.perfisDe(registros);
   for(const rec of Object.values(presencas)) verificarPresenca(rec);
+  for(const rec of Object.values(registros)) if(rec.tipo==="sala-audio" && rec.senhaSala) verificarSalaAudio(rec);
   $("status-rede").textContent = (conectado?"no ar":"conectando…")+" · "+Object.keys(perfis).length+" pessoa(s) · sem banco central";
   desenharPessoas(); desenharSalas(); await desenharMensagens();
 }
@@ -480,7 +523,7 @@ let presencas={};
 const estaOnline = n => { const p=presencas[n]; return !!(p && p.online!==false && Date.now()-p.ts<75000); };
 async function publicarPresenca(){
   if(!ident) return;
-  try{ await SALVE.publicar(ident,{tipo:"presenca",online:true,sala:salaVoz?salaVoz.id:null,salaNome:salaVoz?salaVoz.nome:null,mudo:!!(salaVoz&&salaVoz.mudo)},{espelho:false,eco:false}); }catch(e){}
+  try{ await SALVE.publicar(ident,{tipo:"presenca",online:true,sala:salaVoz?salaVoz.id:null,salaNome:salaVoz?salaVoz.nome:null,salaPrivada:!!(salaVoz&&salaVoz.privada),mudo:!!(salaVoz&&salaVoz.mudo)},{espelho:false,eco:false}); }catch(e){}
 }
 const presencasVerificadas=new Set();
 async function verificarPresenca(rec){
@@ -599,13 +642,22 @@ function membrosDaSala(id){
   if(salaVoz && salaVoz.id===id && ident) membros.add(ident.nome);
   return [...membros].sort();
 }
+const salasVerificadas=new Set();
+async function verificarSalaAudio(rec){
+  if(salasVerificadas.has(rec.id)) return;
+  const perfil=perfis[rec.de]; if(!perfil) return;
+  if(await SALVE.verificar(rec,perfil.ecdsaPub)){ salasVerificadas.add(rec.id); desenharSalas(); }
+}
 function salasConhecidas(){
   const salas=new Map([[SALA_GERAL.id,{...SALA_GERAL,criador:null}]]);
   for(const rec of Object.values(registros)){
-    if(rec.tipo==="sala-audio" && rec.sala && rec.nomeSala) salas.set(rec.sala,{id:rec.sala,nome:String(rec.nomeSala).slice(0,40),criador:rec.de});
+    if(rec.tipo==="sala-audio" && rec.sala && rec.nomeSala){
+      if(rec.senhaSala && !salasVerificadas.has(rec.id)) continue; // prova de senha só vale com assinatura do criador conferida
+      salas.set(rec.sala,{id:rec.sala,nome:String(rec.nomeSala).slice(0,40),criador:rec.de,senha:rec.senhaSala||null});
+    }
   }
   for(const p of Object.values(presencas)){
-    if(p.sala && p.salaNome && !salas.has(p.sala)) salas.set(p.sala,{id:p.sala,nome:String(p.salaNome).slice(0,40),criador:null});
+    if(p.sala && p.salaNome && !salas.has(p.sala)) salas.set(p.sala,{id:p.sala,nome:String(p.salaNome).slice(0,40),criador:null,senha:p.salaPrivada?{pendente:true}:null});
   }
   return [...salas.values()];
 }
@@ -616,7 +668,7 @@ function desenharSalas(){
     const membros=membrosDaSala(sala.id);
     const dentro=salaVoz&&salaVoz.id===sala.id;
     const lotada=!SALVE.podeEntrarSala(membros,ident.nome);
-    return '<div class="sala-linha"><div><b>🎙️ '+esc(sala.nome)+'</b><br><span>'+membros.length+'/'+SALVE.LIMITE_SALA+' falando'+(sala.criador?' · criada por @'+esc(sala.criador):'')+(lotada&&!dentro?' · LOTOU — cria a sua 😉':'')+'</span></div>'
+    return '<div class="sala-linha"><div><b>🎙️ '+esc(sala.nome)+(sala.senha?' 🔒':'')+'</b><br><span>'+membros.length+'/'+SALVE.LIMITE_SALA+' falando'+(sala.senha?' · privada, só com senha':'')+(sala.criador?' · criada por @'+esc(sala.criador):'')+(lotada&&!dentro?' · LOTOU — cria a sua 😉':'')+'</span></div>'
       +(dentro?'<span class="online">● você está aqui</span>':'<button data-entrar-sala="'+esc(sala.id)+'" '+(lotada?'disabled':'')+'>Entrar e falar</button>')+'</div>';
   }).join("");
   document.querySelectorAll("[data-entrar-sala]").forEach(b=>b.onclick=()=>{
@@ -630,7 +682,7 @@ function desenharMembrosSala(){
   caixa.classList.toggle("oculto",!salaVoz);
   if(!salaVoz) return;
   const membros=membrosDaSala(salaVoz.id);
-  $("sala-atual-titulo").innerHTML="Você está na <b>🎙️ "+esc(salaVoz.nome)+"</b> — "+membros.length+"/"+SALVE.LIMITE_SALA+" falando ao mesmo tempo.";
+  $("sala-atual-titulo").innerHTML="Você está na <b>🎙️ "+esc(salaVoz.nome)+(salaVoz.privada?" 🔒":"")+"</b> — "+membros.length+"/"+SALVE.LIMITE_SALA+" falando ao mesmo tempo.";
   $("sala-membros").innerHTML=membros.map(n=>{
     const falando = n===ident.nome ? salaVoz.euFalando : !!(salaVoz.peers.get(n)&&salaVoz.peers.get(n).falando);
     const mudo = n===ident.nome ? salaVoz.mudo : !!(presencas[n]&&presencas[n].mudo);
@@ -652,16 +704,25 @@ function vigiarNivel(stream,aoMudar){
     return ()=>clearInterval(timer);
   }catch(e){ return ()=>{}; }
 }
-async function entrarSala(sala){
+async function entrarSala(sala, chavePronta){
   if(!ident) return;
   if(salaVoz && salaVoz.id===sala.id) return;
   const membros=membrosDaSala(sala.id);
   if(!SALVE.podeEntrarSala(membros,ident.nome)){ alert("A sala "+sala.nome+" lotou ("+SALVE.LIMITE_SALA+"/"+SALVE.LIMITE_SALA+"). Cria a sua aqui embaixo! 🎙️"); return; }
+  let chaveSala=chavePronta||null;
+  if(sala.senha && sala.senha.pendente && !chaveSala){ alert("🔒 A sala \""+sala.nome+"\" é privada e o registro dela ainda não chegou nos espelhos. Espera um pouquinho e tenta de novo."); return; }
+  if(sala.senha && !chaveSala){
+    const senha=prompt("🔒 A sala \""+sala.nome+"\" é privada. Digita a senha pra entrar:");
+    if(senha===null) return;
+    const conf=await SALVE.conferirSenhaSala(senha,sala.senha);
+    if(!conf.ok){ alert("Senha errada 🔒 — você não entrou na sala."); return; }
+    chaveSala=conf.chave;
+  }
   if(salaVoz) sairSala();
   try{
     $("sala-status") && ($("sala-status").textContent="Pedindo permissão do microfone…");
     const stream=await pegarMicrofone();
-    salaVoz={id:sala.id,nome:sala.nome,stream,mudo:false,peers:new Map(),euFalando:false,pararNivel:null};
+    salaVoz={id:sala.id,nome:sala.nome,stream,mudo:false,peers:new Map(),euFalando:false,pararNivel:null,chaveSala,privada:!!sala.senha};
     salaVoz.pararNivel=vigiarNivel(stream,f=>{ if(salaVoz&&salaVoz.euFalando!==f){ salaVoz.euFalando=f; desenharMembrosSala(); } });
     await publicarPresenca();
     desenharSalas();
@@ -706,13 +767,17 @@ async function chamarNaSala(nome){
   if(salaVoz.peers.size>=SALVE.LIMITE_SALA-1) return; // teto da malha
   const par=novoParSala(nome); par.ofereci=true;
   const oferta=await par.pc.createOffer(); await par.pc.setLocalDescription(oferta);
-  await enviarSinal(nome,{sinal:"sala-oferta",sala:salaVoz.id,sdp:oferta});
+  const prova=await SALVE.provaEntradaSala(salaVoz.chaveSala,salaVoz.id,ident.nome,nome,oferta);
+  await enviarSinal(nome,{sinal:"sala-oferta",sala:salaVoz.id,sdp:oferta,prova});
 }
 async function receberSinalSala(rec,corpo){
   if(!salaVoz || corpo.sala!==salaVoz.id) return;
   const nome=rec.de;
   if(corpo.sinal==="sala-saiu"){ fecharPar(nome); desenharSalas(); return; }
   if(corpo.sinal==="sala-oferta"){
+    if(salaVoz.chaveSala && !(await SALVE.conferirEntradaSala(salaVoz.chaveSala,salaVoz.id,nome,ident.nome,corpo.sdp,corpo.prova))){
+      enviarSinal(nome,{sinal:"sala-senha-errada",sala:salaVoz.id}).catch(()=>{}); return; // sem a senha, não entra na malha
+    }
     const membros=membrosDaSala(salaVoz.id);
     if(!SALVE.podeEntrarSala([...new Set([...membros,nome])],nome) && !salaVoz.peers.has(nome)){
       enviarSinal(nome,{sinal:"sala-cheia",sala:salaVoz.id}).catch(()=>{}); return;
@@ -728,11 +793,13 @@ async function receberSinalSala(rec,corpo){
     for(const c of par.candidatos) await par.pc.addIceCandidate(c).catch(()=>{});
     par.candidatos=[];
     const resposta=await par.pc.createAnswer(); await par.pc.setLocalDescription(resposta);
-    await enviarSinal(nome,{sinal:"sala-resposta",sala:salaVoz.id,sdp:resposta});
+    const prova=await SALVE.provaEntradaSala(salaVoz.chaveSala,salaVoz.id,ident.nome,nome,resposta);
+    await enviarSinal(nome,{sinal:"sala-resposta",sala:salaVoz.id,sdp:resposta,prova});
     desenharSalas();
   }
   else if(corpo.sinal==="sala-resposta"){
     const par=salaVoz.peers.get(nome); if(!par) return;
+    if(salaVoz.chaveSala && !(await SALVE.conferirEntradaSala(salaVoz.chaveSala,salaVoz.id,nome,ident.nome,corpo.sdp,corpo.prova))){ fecharPar(nome); return; }
     await par.pc.setRemoteDescription(corpo.sdp).catch(()=>{});
     for(const c of par.candidatos) await par.pc.addIceCandidate(c).catch(()=>{});
     par.candidatos=[]; desenharSalas();
@@ -741,6 +808,10 @@ async function receberSinalSala(rec,corpo){
     const par=salaVoz.peers.get(nome); if(!par) return;
     if(par.pc.remoteDescription) par.pc.addIceCandidate(corpo.candidato).catch(()=>{});
     else par.candidatos.push(corpo.candidato);
+  }
+  else if(corpo.sinal==="sala-senha-errada"){
+    $("sala-status").textContent="A sala recusou: senha errada 🔒";
+    sairSala();
   }
   else if(corpo.sinal==="sala-cheia"){
     $("sala-status").textContent="A sala lotou ("+SALVE.LIMITE_SALA+"/"+SALVE.LIMITE_SALA+"). Cria a sua aqui embaixo! 🎙️";
@@ -758,12 +829,16 @@ $("btn-criar-sala").onclick=async()=>{
   if(!ident) return;
   const nome=$("nova-sala").value.trim().slice(0,40);
   if(nome.length<3){ alert("Dá um nome pra sua sala (3 letras pelo menos)."); return; }
+  const senha=$("nova-sala-senha").value;
+  if(senha && senha.length<4){ alert("Senha muito curta — usa 4 caracteres pelo menos, ou deixa vazia pra sala aberta."); return; }
   const id=SALVE.slugSala(nome)+"-"+Math.random().toString(36).slice(2,7);
   try{
-    await SALVE.publicar(ident,{tipo:"sala-audio",sala:id,nomeSala:nome});
-    $("nova-sala").value="";
+    let prova=null, chave=null;
+    if(senha){ const p=await SALVE.criarProvaSenhaSala(senha); prova=p.registro; chave=p.chave; }
+    await SALVE.publicar(ident,{tipo:"sala-audio",sala:id,nomeSala:nome,senhaSala:prova});
+    $("nova-sala").value=""; $("nova-sala-senha").value="";
     atualizar();
-    entrarSala({id,nome});
+    entrarSala({id,nome,senha:prova},chave);
   }catch(e){ alert("Não deu pra criar a sala: "+e.message); }
 };
 // poda quem sumiu da sala e mantém contagens vivas
