@@ -29,6 +29,8 @@ button:disabled{opacity:.5}
 .linha{display:flex;gap:8px}.linha>*{flex:1}.linha>button{flex:0 0 auto}
 .pessoa{display:flex;justify-content:space-between;align-items:center;padding:10px 4px;border-bottom:1px solid var(--cinza2);cursor:pointer}
 .pessoa b{color:#fff}.pessoa span{color:#aaa;font-size:12px}
+.pessoa .ligar{padding:8px 12px;font-size:14px}
+.online{color:#7ee787!important;font-weight:700}
 .msg{margin:8px 0;padding:10px 12px;border-radius:12px;background:var(--cinza);max-width:88%}
 .msg.minha{background:var(--vermelho);margin-left:auto}
 .msg .quem{font-size:12px;font-weight:700;opacity:.85}
@@ -76,9 +78,21 @@ a{color:#ff6b66}
 <div class="card">
 <div class="linha" style="align-items:center">
 <div>Você é <b id="meu-nome"></b><br><span id="status-rede" class="aviso">conectando aos espelhos…</span></div>
+<button class="sec" id="btn-som">🔔 Som ligado</button>
 <button class="sec" id="btn-backup">Meu backup</button>
 </div>
 <p id="backup-out" class="aviso oculto"></p>
+</div>
+
+<div class="card oculto" id="chamada-card">
+<h2 id="chamada-titulo">📞 Ligação</h2>
+<p id="chamada-status" class="aviso"></p>
+<div class="linha">
+<button id="btn-atender" class="oculto">Atender</button>
+<button id="btn-recusar" class="sec oculto">Recusar</button>
+<button id="btn-encerrar" class="oculto">Encerrar</button>
+</div>
+<audio id="audio-remoto" autoplay></audio>
 </div>
 
 <div class="card">
@@ -90,6 +104,7 @@ a{color:#ff6b66}
 <div class="card">
 <h2 id="titulo-conversa">📣 Sala geral</h2>
 <p id="nota-conversa" class="aviso">Sala pública: o que você escrever aqui é público e assinado com sua chave.</p>
+<p class="linha"><button id="btn-ligar" class="oculto">📞 Ligar por voz</button><button id="btn-convidar" class="sec">Convidar alguém pro SALVE</button></p>
 <div id="msgs"></div>
 <div class="linha">
 <input id="texto" placeholder="escreve aí…" maxlength="1000" autocomplete="off">
@@ -100,7 +115,7 @@ a{color:#ff6b66}
 </section>
 </main>
 <footer>
-SALVE roda sem banco de dados central e sem servidor próprio: cada perfil e mensagem é um documento assinado espelhado em paste público (Paste-Database) e anunciado em brokers MQTT públicos, sem servidor próprio. Conversa direta vai cifrada (ECDH + AES-GCM) — no espelho fica só o código embaralhado; quem vê o espelho sabe quem falou com quem e quando, mas não lê o conteúdo. Sala geral é pública. Como não há dono do banco, um @nome vale pela primeira chave que o reivindicou: mensagens de outra chave usando o mesmo nome são recusadas. Apagar de verdade um paste público não é garantido. Feito por Julio Campos Machado.
+SALVE roda sem banco de dados central e sem servidor próprio: cada perfil e mensagem é um documento assinado espelhado em paste público (Paste-Database) e anunciado em brokers MQTT públicos, sem servidor próprio. Conversa direta vai cifrada (ECDH + AES-GCM) — no espelho fica só o código embaralhado; quem vê o espelho sabe quem falou com quem e quando, mas não lê o conteúdo. Sala geral é pública. Ligação de voz é aparelho-a-aparelho (WebRTC): o microfone só é pedido ao ligar ou atender, e a sinalização passa assinada pelos brokers — sem servidor de chamada. Quem não está com o SALVE aberto não recebe ligação nem notificação push (o navegador não entrega isso sem servidor): pra essa pessoa, use o convite. Como não há dono do banco, um @nome vale pela primeira chave que o reivindicou: mensagens de outra chave usando o mesmo nome são recusadas. Apagar de verdade um paste público não é garantido. Feito por Julio Campos Machado.
 </footer>
 
 <script id="salve-core">
@@ -197,9 +212,9 @@ const SALVE = (() => {
       let pronto=false, buf=new Uint8Array(0);
       const fila=[];
       const api={ url, ws,
-        publicar(topico, texto){
+        publicar(topico, texto, retido){
           const corpo=[...mqttStr(topico),...enc.encode(texto)];
-          const pkt=mqttPacote(0x31,corpo); // PUBLISH QoS0 + retained
+          const pkt=mqttPacote(retido===false?0x30:0x31,corpo); // PUBLISH QoS0, retained salvo sinal efêmero
           if(pronto) ws.send(pkt); else fila.push(pkt);
         },
         fechar(){ try{ws.close();}catch(e){} } };
@@ -215,7 +230,7 @@ const SALVE = (() => {
           let mult=1,len=0,i=1;
           while(i<buf.length){ const b=buf[i++]; len+=(b&127)*mult; mult*=128; if(!(b&128)) break; }
           if(buf.length < i+len) break;
-          const tipo=buf[0]>>4, corpo=buf.slice(i,i+len); buf=buf.slice(i+len);
+          const bufTipo=buf[0], tipo=buf[0]>>4, corpo=buf.slice(i,i+len); buf=buf.slice(i+len);
           if(tipo===2){ // CONNACK -> assina tudo do SALVE
             pronto=true; clearTimeout(timer);
             ws.send(mqttPacote(0x82,[0,1,...mqttStr(TOPICO+"/#"),0]));
@@ -226,7 +241,7 @@ const SALVE = (() => {
             const tl=(corpo[0]<<8)|corpo[1];
             const topico=dec.decode(corpo.slice(2,2+tl));
             const texto=dec.decode(corpo.slice(2+tl));
-            try{ aoReceber(topico, JSON.parse(texto)); }catch(e){}
+            try{ aoReceber(topico, JSON.parse(texto), !!(bufTipo&1)); }catch(e){}
           }
         }
       };
@@ -237,22 +252,23 @@ const SALVE = (() => {
   let conexoes=[], aoRegistro=null;
   async function conectar(aoReceber){
     aoRegistro=aoReceber;
-    const resultados=await Promise.allSettled(BROKERS.map(u=>conectarBroker(u,(t,r)=>aoRegistro&&aoRegistro(t,r))));
+    const resultados=await Promise.allSettled(BROKERS.map(u=>conectarBroker(u,(t,r,ret)=>aoRegistro&&aoRegistro(t,r,ret))));
     conexoes=resultados.filter(r=>r.status==="fulfilled").map(r=>r.value);
     conexoes.forEach(c=>{ c.aoFechar=()=>{ conexoes=conexoes.filter(x=>x!==c); setTimeout(()=>conectar(aoRegistro).catch(()=>{}),5000); }; });
     if(!conexoes.length) throw new Error("nenhum broker público respondeu");
     return conexoes.length;
   }
-  const topicoDe = rec => TOPICO+"/"+rec.tipo+"/"+(rec.tipo==="perfil"?rec.de:rec.tipo==="dm"?rec.para+"/"+rec.id:rec.id);
-  async function publicar(ident, rec){
+  const topicoDe = rec => TOPICO+"/"+rec.tipo+"/"+(rec.tipo==="perfil"||rec.tipo==="presenca"?rec.de:(rec.tipo==="dm"||rec.tipo==="sinal")?rec.para+"/"+rec.id:rec.id);
+  async function publicar(ident, rec, opcoes){
+    opcoes=opcoes||{};
     rec.v=1; rec.app="SALVE"; rec.id=rec.id||novoId(); rec.ts=rec.ts||Date.now(); rec.de=ident.nome;
     rec.espelhos=[];
-    try{ rec.espelhos.push(await espelharPaste(rec)); }catch(e){ /* segue só nos brokers */ }
+    if(opcoes.espelho!==false){ try{ rec.espelhos.push(await espelharPaste(rec)); }catch(e){ /* segue só nos brokers */ } }
     await assinar(ident,rec);
     if(!conexoes.length) await conectar(aoRegistro||(()=>{}));
     const texto=JSON.stringify(rec);
-    conexoes.forEach(c=>c.publicar(topicoDe(rec),texto));
-    if(aoRegistro) aoRegistro(topicoDe(rec),rec);
+    conexoes.forEach(c=>c.publicar(topicoDe(rec),texto,opcoes.retido));
+    if(aoRegistro && opcoes.eco!==false) aoRegistro(topicoDe(rec),rec,false);
     return rec;
   }
   /* perfis: primeira reivindicação válida de cada @nome vence */
@@ -289,8 +305,15 @@ async function atualizar(){
 }
 async function ligarRede(){
   try{
-    const n = await SALVE.conectar((topico,rec)=>{
-      if(rec && rec.id && !registros[rec.id]){ registros[rec.id]=rec; salvarCache(); atualizar(); }
+    const n = await SALVE.conectar(async (topico,rec,retido)=>{
+      if(!rec || !rec.id) return;
+      if(rec.tipo==="sinal"){ if(!retido) receberSinal(rec); return; }
+      if(rec.tipo==="presenca"){ presencas[rec.de]=rec; desenharPessoas(); return; }
+      if(!registros[rec.id]){
+        registros[rec.id]=rec; salvarCache();
+        if(ident && rec.de!==ident.nome && (rec.tipo==="sala"||(rec.tipo==="dm"&&rec.para===ident.nome)) && rec.ts>abriuEm-5000) tocarUhOh();
+        atualizar();
+      }
     });
     conectado=true;
     $("status-rede").textContent="no ar em "+n+" broker(s) público(s) · recebendo espelhos…";
@@ -301,9 +324,11 @@ function desenharPessoas(){
   const nomes = Object.keys(perfis).filter(n=>!ident || n!==ident.nome).sort();
   $("pessoas").innerHTML = nomes.length ? nomes.map(n=>{
     const ult = Math.max(0,...Object.values(registros).filter(r=>r.de===n).map(r=>r.ts||0));
-    return '<div class="pessoa" data-nome="'+esc(n)+'"><b>@'+esc(n)+'</b><span>🔒 direto cifrado'+(ult?" · visto "+hora(ult):"")+'</span></div>';
+    const on = estaOnline(n);
+    return '<div class="pessoa" data-nome="'+esc(n)+'"><b>@'+esc(n)+'</b><span class="'+(on?"online":"")+'">'+(on?"● no SALVE agora":"🔒 direto cifrado"+(ult?" · visto "+hora(ult):""))+'</span><button class="ligar" data-ligar="'+esc(n)+'">📞</button></div>';
   }).join("") : '<p class="aviso">ninguém ainda — chama alguém pra criar o @nome</p>';
   document.querySelectorAll("#pessoas .pessoa").forEach(el=>el.onclick=()=>abrirConversa(el.dataset.nome));
+  document.querySelectorAll("#pessoas [data-ligar]").forEach(el=>el.onclick=e=>{ e.stopPropagation(); ligarPara(el.dataset.ligar); });
 }
 async function mensagensValidas(){
   const lista=[];
@@ -337,6 +362,7 @@ function abrirConversa(nome){
   conversaAtual = nome;
   $("titulo-conversa").textContent = nome ? "🔒 @"+nome : "📣 Sala geral";
   $("nota-conversa").textContent = nome ? "Direto cifrado de ponta a ponta: no espelho público fica só o código embaralhado." : "Sala pública: o que você escrever aqui é público e assinado com sua chave.";
+  $("btn-ligar").classList.toggle("oculto",!nome);
   desenharMensagens();
 }
 $("abrir-sala").onclick = ()=>abrirConversa(null);
@@ -388,11 +414,145 @@ async function enviar(){
   }catch(e){ st.innerHTML='<span class="erro">não foi: '+esc(e.message)+'</span>'; }
   $("btn-enviar").disabled=false;
 }
+
+/* --- som "uh-oh" sintetizado (original, WebAudio) --- */
+const abriuEm = Date.now();
+let somLigado = localStorage.getItem("salve_som")!=="0", ctxAudio=null;
+function atualizarBotaoSom(){ $("btn-som").textContent = somLigado?"🔔 Som ligado":"🔕 Som desligado"; }
+$("btn-som").onclick=()=>{ somLigado=!somLigado; localStorage.setItem("salve_som",somLigado?"1":"0"); atualizarBotaoSom(); if(somLigado) tocarUhOh(); };
+atualizarBotaoSom();
+document.addEventListener("pointerdown",()=>{ if(ctxAudio&&ctxAudio.state==="suspended") ctxAudio.resume(); },{passive:true});
+function notaUhOh(freq,inicio,dur){
+  const o=ctxAudio.createOscillator(), g=ctxAudio.createGain(), f=ctxAudio.createBiquadFilter();
+  o.type="sawtooth"; o.frequency.setValueAtTime(freq,inicio);
+  o.frequency.exponentialRampToValueAtTime(freq*0.82,inicio+dur);
+  f.type="bandpass"; f.frequency.value=freq*2.2; f.Q.value=2.5;
+  g.gain.setValueAtTime(0,inicio); g.gain.linearRampToValueAtTime(0.22,inicio+0.02);
+  g.gain.exponentialRampToValueAtTime(0.001,inicio+dur);
+  o.connect(f).connect(g).connect(ctxAudio.destination); o.start(inicio); o.stop(inicio+dur+0.02);
+}
+function tocarUhOh(){
+  if(!somLigado) return;
+  try{
+    ctxAudio = ctxAudio || new (window.AudioContext||window.webkitAudioContext)();
+    if(ctxAudio.state==="suspended") ctxAudio.resume();
+    const t=ctxAudio.currentTime+0.02;
+    notaUhOh(620,t,0.16); notaUhOh(440,t+0.19,0.24); // "uh-oh": duas notas curtas descendentes
+  }catch(e){}
+}
+
+/* --- presença (efêmera, sem espelho) --- */
+let presencas={};
+const estaOnline = n => { const p=presencas[n]; return !!(p && p.online!==false && Date.now()-p.ts<75000); };
+async function publicarPresenca(){
+  if(!ident) return;
+  try{ await SALVE.publicar(ident,{tipo:"presenca",online:true},{espelho:false,eco:false}); }catch(e){}
+}
+window.addEventListener("beforeunload",()=>{ if(ident) SALVE.publicar(ident,{tipo:"presenca",online:false},{espelho:false,eco:false}).catch(()=>{}); });
+
+/* --- convite pra quem não instalou (sem push: navegador não entrega) --- */
+const LINK_SALVE="https://juliocamposmachado.github.io/salve/";
+async function convidar(nome){
+  const texto="Salve! 📣 Entra no SALVE, app de conversa sem banco de dados, direto cifrado e ligação de voz: "+LINK_SALVE+(nome?" — me procura lá: @"+ident.nome:"");
+  try{ if(navigator.share){ await navigator.share({title:"SALVE",text:texto,url:LINK_SALVE}); return; } throw 0; }
+  catch(e){ try{ await navigator.clipboard.writeText(texto); alert("Convite copiado — cola onde quiser mandar."); }catch(_){ prompt("Copia o convite:",texto); } }
+}
+$("btn-convidar").onclick=()=>convidar();
+
+/* --- ligação de voz WebRTC, sinalização assinada pelos brokers --- */
+let chamada=null; const sinaisVistos=new Set();
+function mostrarChamada(titulo,status,botoes){
+  $("chamada-card").classList.remove("oculto");
+  $("chamada-titulo").textContent=titulo; $("chamada-status").textContent=status;
+  ["atender","recusar","encerrar"].forEach(b=>$("btn-"+b).classList.toggle("oculto",!botoes.includes(b)));
+}
+function esconderChamada(){ $("chamada-card").classList.add("oculto"); }
+async function enviarSinal(para,corpo){
+  await SALVE.publicar(ident,{tipo:"sinal",para,corpo},{espelho:false,retido:false,eco:false});
+}
+function novoPC(para){
+  const pc=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun.cloudflare.com:3478"}]});
+  pc.onicecandidate=e=>{ if(e.candidate) enviarSinal(para,{sinal:"ice",candidato:e.candidate.toJSON()}).catch(()=>{}); };
+  pc.ontrack=e=>{ $("audio-remoto").srcObject=e.streams[0]; };
+  pc.onconnectionstatechange=()=>{
+    if(!chamada||chamada.pc!==pc) return;
+    if(pc.connectionState==="connected"){ chamada.estado="em ligação"; mostrarChamada("📞 @"+para,"Em ligação — voz aparelho-a-aparelho.",["encerrar"]); }
+    if(["failed","disconnected","closed"].includes(pc.connectionState) && chamada.estado==="em ligação") fimChamada("Ligação caiu ("+pc.connectionState+").");
+  };
+  return pc;
+}
+async function pegarMicrofone(){
+  return navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+}
+function fimChamada(aviso){
+  if(chamada){ try{chamada.pc&&chamada.pc.close();}catch(e){} chamada.stream&&chamada.stream.getTracks().forEach(t=>t.stop()); clearTimeout(chamada.timer); clearInterval(chamada.toque); }
+  chamada=null; $("audio-remoto").srcObject=null;
+  if(aviso){ mostrarChamada("📞 Ligação",aviso,[]); setTimeout(esconderChamada,5000); } else esconderChamada();
+}
+async function ligarPara(nome){
+  if(!ident||chamada) return;
+  if(!perfis[nome] || !estaOnline(nome)){
+    mostrarChamada("📞 @"+nome,"@"+nome+" não está com o SALVE aberto agora. Sem servidor, não há notificação push pra acordar o aparelho dela — manda o convite pra ela instalar e entrar.",[]);
+    const b=document.createElement("button"); b.textContent="Compartilhar convite pra @"+nome;
+    b.onclick=()=>convidar(nome); $("chamada-status").appendChild(document.createElement("br")); $("chamada-status").appendChild(b);
+    setTimeout(()=>{ if(!chamada) esconderChamada(); },15000);
+    return;
+  }
+  try{
+    mostrarChamada("📞 @"+nome,"Pedindo permissão do microfone…",["encerrar"]);
+    const stream=await pegarMicrofone();
+    const pc=novoPC(nome); stream.getTracks().forEach(t=>pc.addTrack(t,stream));
+    chamada={para:nome,pc,stream,estado:"chamando",candidatos:[]};
+    const oferta=await pc.createOffer(); await pc.setLocalDescription(oferta);
+    await enviarSinal(nome,{sinal:"oferta",sdp:oferta});
+    mostrarChamada("📞 @"+nome,"Chamando… esperando atender.",["encerrar"]);
+    chamada.timer=setTimeout(()=>{ if(chamada&&chamada.estado==="chamando"){ enviarSinal(nome,{sinal:"fim"}).catch(()=>{}); fimChamada("@"+nome+" não atendeu. Se ela não instalou ainda, usa o botão Convidar."); } },35000);
+  }catch(e){ fimChamada("Não deu pra ligar: "+(e.name==="NotAllowedError"?"permissão do microfone negada.":e.message)); }
+}
+$("btn-ligar").onclick=()=>{ if(conversaAtual) ligarPara(conversaAtual); };
+$("btn-encerrar").onclick=()=>{ if(chamada){ enviarSinal(chamada.para,{sinal:"fim"}).catch(()=>{}); fimChamada("Ligação encerrada."); } };
+$("btn-recusar").onclick=()=>{ if(chamada){ enviarSinal(chamada.para,{sinal:"recusou"}).catch(()=>{}); fimChamada("Você recusou a ligação."); } };
+$("btn-atender").onclick=async()=>{
+  if(!chamada||chamada.estado!=="recebendo") return;
+  try{
+    mostrarChamada("📞 @"+chamada.para,"Pedindo permissão do microfone…",["encerrar"]);
+    const stream=await pegarMicrofone();
+    const pc=novoPC(chamada.para); stream.getTracks().forEach(t=>pc.addTrack(t,stream));
+    chamada.pc=pc; chamada.stream=stream; chamada.estado="conectando"; clearInterval(chamada.toque);
+    await pc.setRemoteDescription(chamada.oferta);
+    for(const c of chamada.candidatos) await pc.addIceCandidate(c).catch(()=>{});
+    const resposta=await pc.createAnswer(); await pc.setLocalDescription(resposta);
+    await enviarSinal(chamada.para,{sinal:"resposta",sdp:resposta});
+    mostrarChamada("📞 @"+chamada.para,"Conectando…",["encerrar"]);
+  }catch(e){ if(chamada) enviarSinal(chamada.para,{sinal:"recusou"}).catch(()=>{}); fimChamada("Não deu pra atender: "+(e.name==="NotAllowedError"?"permissão do microfone negada.":e.message)); }
+};
+async function receberSinal(rec){
+  if(!ident || rec.para!==ident.nome || sinaisVistos.has(rec.id)) return;
+  if(Date.now()-rec.ts>90000) return; // sinal velho não toca
+  sinaisVistos.add(rec.id);
+  const perfil=perfis[rec.de]; if(!perfil) return;
+  if(!(await SALVE.verificar(rec,perfil.ecdsaPub))) return; // impostor fora
+  const corpo=rec.corpo||{};
+  if(corpo.sinal==="oferta"){
+    if(chamada){ enviarSinal(rec.de,{sinal:"ocupado"}).catch(()=>{}); return; }
+    chamada={para:rec.de,oferta:corpo.sdp,estado:"recebendo",candidatos:[]};
+    mostrarChamada("📞 @"+rec.de,"@"+rec.de+" está te ligando por voz.",["atender","recusar"]);
+    tocarUhOh(); chamada.toque=setInterval(tocarUhOh,2500);
+    chamada.timer=setTimeout(()=>{ if(chamada&&chamada.estado==="recebendo") fimChamada("Ligação perdida de @"+rec.de+"."); },35000);
+  } else if(!chamada || chamada.para!==rec.de){ return; }
+  else if(corpo.sinal==="resposta" && chamada.pc){ clearTimeout(chamada.timer); await chamada.pc.setRemoteDescription(corpo.sdp).catch(()=>{}); for(const c of chamada.candidatos) await chamada.pc.addIceCandidate(c).catch(()=>{}); chamada.candidatos=[]; mostrarChamada("📞 @"+rec.de,"Conectando…",["encerrar"]); }
+  else if(corpo.sinal==="ice"){ if(chamada.pc&&chamada.pc.remoteDescription) chamada.pc.addIceCandidate(corpo.candidato).catch(()=>{}); else chamada.candidatos.push(corpo.candidato); }
+  else if(corpo.sinal==="recusou") fimChamada("@"+rec.de+" recusou a ligação.");
+  else if(corpo.sinal==="ocupado") fimChamada("@"+rec.de+" está em outra ligação.");
+  else if(corpo.sinal==="fim") fimChamada("Ligação encerrada por @"+rec.de+".");
+}
+
 function entrar(){
   $("tela-entrada").classList.add("oculto");
   $("tela-app").classList.remove("oculto");
   $("meu-nome").textContent="@"+ident.nome;
   ligarRede(); atualizar();
+  publicarPresenca(); setInterval(publicarPresenca,30000);
 }
 if(ident) entrar();
 </script>
